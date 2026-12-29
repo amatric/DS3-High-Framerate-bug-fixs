@@ -16,10 +16,11 @@ $$v_{\text{correction}} = \frac{\tau}{\Delta t} \cdot \text{penetration}$$
 
 At high framerates (120 / 144 / 240+ FPS), `dt` shrinks and `1/dt` grows 2x–8x, causing contact recovery impulses to explode and launch objects across the room. Skipping physics steps is unsafe because Kinesis and keyframed/character controllers compute per-frame velocities from `frameDt`.
 
-**v2 Solution (Dynamic SolverTau Scaling):**
+**v2.1 Solution (Dynamic SolverTau Scaling + High-FPS Stutter Fix):**
 1. Forwards all DirectInput8 calls cleanly via a 32-bit `dinput8.dll` proxy.
-2. Waits until `deadspace3.exe`'s `.text` section is decrypted in memory at runtime and verifies the exact instruction signature at `0x00B48D20` (`C6 47 48 01 E8 97 16 D6 FF`).
-3. Hooks `hkpWorld::stepDeltaTime` so Havok still steps **every single frame with the real `dt`** (preventing Kinesis/character desync or NaN), while dynamically scaling `m_solverInfo.m_tau = baseTau * min(1.0f, dt / refDt)` via Havok's own `hkpSolverInfo::setTauAndDamping` (`0x008A9510`). This keeps $\tau / \Delta t$ strictly constant at any framerate.
+2. Waits until `deadspace3.exe`'s `.text` section is decrypted in memory at runtime and verifies the exact instruction signatures.
+3. **Havok Physics Fix**: Hooks `hkpWorld::stepDeltaTime` so Havok still steps **every single frame with the real `dt`** (preventing Kinesis/character desync or NaN), while dynamically scaling `m_solverInfo.m_tau = baseTau * min(1.0f, dt / refDt)` via Havok's own `hkpSolverInfo::setTauAndDamping` (`0x008A9510`). This keeps $\tau / \Delta t$ strictly constant at any framerate.
+4. **High-FPS Stutter Fix (`FixHighFPSStutter`)**: At very high framerates (500–1000+ FPS), `GameEngine::Tick` (`0x00B3D980`) hits a repeated-timestamp guard (`0x00B3D9D2: 32 C0` / `xor al, al`) that forces the main loop into `SleepEx(0, TRUE)`, causing severe movement stuttering. Patching `0x00B3D9D2` to `B0 01` (`mov al, 1`) eliminates this stutter completely.
 
 ---
 

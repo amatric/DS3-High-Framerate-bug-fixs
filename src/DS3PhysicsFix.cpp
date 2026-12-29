@@ -7,10 +7,11 @@
 // ============================================================================
 // Configuration
 // ============================================================================
-static bool  g_enabled   = true;
-static float g_refDt     = 1.0f / 60.0f;
-static float g_minTau    = 0.02f;
-static bool  g_enableLog = true;
+static bool  g_enabled        = true;
+static bool  g_fixStutter     = true;
+static float g_refDt          = 1.0f / 60.0f;
+static float g_minTau         = 0.02f;
+static bool  g_enableLog      = true;
 static char  g_modDir[MAX_PATH] = {0};
 
 // ============================================================================
@@ -39,8 +40,9 @@ static void LoadConfig() {
     char iniPath[MAX_PATH];
     snprintf(iniPath, sizeof(iniPath), "%s\\DS3PhysicsFix.ini", g_modDir);
 
-    g_enableLog = GetPrivateProfileIntA("PhysicsFix", "EnableLog", 1, iniPath) != 0;
-    g_enabled   = GetPrivateProfileIntA("PhysicsFix", "Enabled", 1, iniPath) != 0;
+    g_enableLog  = GetPrivateProfileIntA("PhysicsFix", "EnableLog", 1, iniPath) != 0;
+    g_enabled    = GetPrivateProfileIntA("PhysicsFix", "Enabled", 1, iniPath) != 0;
+    g_fixStutter = GetPrivateProfileIntA("PhysicsFix", "FixHighFPSStutter", 1, iniPath) != 0;
 
     // Reference FPS for Havok Baumgarte solver tau scaling (recommended: 60, or 30 for original console stiffness)
     int refFps = GetPrivateProfileIntA("PhysicsFix", "PhysicsFPS", 60, iniPath);
@@ -56,8 +58,8 @@ static void LoadConfig() {
         if (f) fclose(f);
     }
 
-    LogMsg("DS3PhysicsFix v2 (SolverTau Scaling) initialized. Enabled=%d, PhysicsFPS=%d (refDt=%.6fs)",
-           g_enabled ? 1 : 0, refFps, g_refDt);
+    LogMsg("DS3PhysicsFix v2.1 (SolverTau + StutterFix) initialized. Enabled=%d, FixHighFPSStutter=%d, PhysicsFPS=%d (refDt=%.6fs)",
+           g_enabled ? 1 : 0, g_fixStutter ? 1 : 0, refFps, g_refDt);
 }
 
 // ============================================================================
@@ -150,6 +152,18 @@ static constexpr uintptr_t ADDR_STEP_ORIG        = 0x008aa3c0;
 static constexpr uintptr_t ADDR_SET_TAU_DAMPING  = 0x008a9510;
 static constexpr uintptr_t OFFSET_SOLVER_INFO    = 0x1c0;
 
+// High-FPS repeated-timestamp SleepEx(0, TRUE) stutter guard in GameEngine::Tick (+0xc8):
+//   0x00b3d9cc: 89 81 E0 0A 00 00   mov dword ptr [ecx + 0xae0], eax
+//   0x00b3d9d2: 32 C0               xor al, al  --> patched to B0 01 (mov al, 1)
+//   0x00b3d9d4: C3                  ret
+static constexpr uintptr_t ADDR_STUTTER_SIG      = 0x00b3d9cc;
+static constexpr uintptr_t ADDR_STUTTER_PATCH    = 0x00b3d9d2;
+static const uint8_t EXPECTED_STUTTER_BYTES[9] = {
+    0x89, 0x81, 0xE0, 0x0A, 0x00, 0x00,
+    0x32, 0xC0,
+    0xC3
+};
+
 static const uint8_t EXPECTED_BYTES[9] = {
     0xC6, 0x47, 0x48, 0x01,       // mov byte ptr [edi + 0x48], 1
     0xE8, 0x97, 0x16, 0xD6, 0xFF  // call 0x008aa3c0
@@ -226,8 +240,8 @@ static bool IsMemoryReadable(uintptr_t addr, size_t size) {
 
 static DWORD WINAPI InitThread(LPVOID) {
     LoadConfig();
-    if (!g_enabled) {
-        LogMsg("PhysicsFix disabled in INI; exiting hook thread.");
+    if (!g_enabled && !g_fixStutter) {
+        LogMsg("All fixes disabled in INI; exiting hook thread.");
         return 0;
     }
 
@@ -244,31 +258,51 @@ static DWORD WINAPI InitThread(LPVOID) {
     }
 
     if (!found) {
-        LogMsg("ERROR: Timed out waiting for signature at 0x%08X. Patch not applied.", static_cast<unsigned>(ADDR_SIGNATURE));
+        LogMsg("ERROR: Timed out waiting for signature at 0x%08X. Patches not applied.", static_cast<unsigned>(ADDR_SIGNATURE));
         return 0;
     }
 
-    LogMsg("Signature verified at 0x%08X! Patching call at 0x%08X -> HookedStepDeltaTime (0x%08X)...",
-           static_cast<unsigned>(ADDR_SIGNATURE),
-           static_cast<unsigned>(ADDR_CALL_SITE),
-           static_cast<unsigned>(reinterpret_cast<uintptr_t>(&HookedStepDeltaTime)));
+    if (g_enabled) {
+        LogMsg("Signature verified at 0x%08X! Patching call at 0x%08X -> HookedStepDeltaTime (0x%08X)...",
+               static_cast<unsigned>(ADDR_SIGNATURE),
+               static_cast<unsigned>(ADDR_CALL_SITE),
+               static_cast<unsigned>(reinterpret_cast<uintptr_t>(&HookedStepDeltaTime)));
 
-    DWORD oldProt = 0;
-    if (!VirtualProtect(reinterpret_cast<LPVOID>(ADDR_CALL_SITE), 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        LogMsg("ERROR: VirtualProtect failed (err=%lu).", GetLastError());
-        return 0;
+        DWORD oldProt = 0;
+        if (!VirtualProtect(reinterpret_cast<LPVOID>(ADDR_CALL_SITE), 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            LogMsg("ERROR: VirtualProtect failed for physics hook (err=%lu).", GetLastError());
+        } else {
+            uintptr_t hookAddr = reinterpret_cast<uintptr_t>(&HookedStepDeltaTime);
+            int32_t relOffset = static_cast<int32_t>(hookAddr - (ADDR_CALL_SITE + 5));
+            *reinterpret_cast<uint8_t*>(ADDR_CALL_SITE) = 0xE8;
+            *reinterpret_cast<int32_t*>(ADDR_CALL_SITE + 1) = relOffset;
+
+            DWORD tmpProt = 0;
+            VirtualProtect(reinterpret_cast<LPVOID>(ADDR_CALL_SITE), 5, oldProt, &tmpProt);
+            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(ADDR_CALL_SITE), 5);
+            LogMsg("SUCCESS: Havok hkpWorld::stepDeltaTime (SolverTau Scaling) hook installed!");
+        }
     }
 
-    uintptr_t hookAddr = reinterpret_cast<uintptr_t>(&HookedStepDeltaTime);
-    int32_t relOffset = static_cast<int32_t>(hookAddr - (ADDR_CALL_SITE + 5));
-    *reinterpret_cast<uint8_t*>(ADDR_CALL_SITE) = 0xE8;
-    *reinterpret_cast<int32_t*>(ADDR_CALL_SITE + 1) = relOffset;
+    if (g_fixStutter) {
+        if (IsMemoryReadable(ADDR_STUTTER_SIG, sizeof(EXPECTED_STUTTER_BYTES)) &&
+            memcmp(reinterpret_cast<const void*>(ADDR_STUTTER_SIG), EXPECTED_STUTTER_BYTES, sizeof(EXPECTED_STUTTER_BYTES)) == 0) {
+            DWORD oldProt = 0;
+            if (VirtualProtect(reinterpret_cast<LPVOID>(ADDR_STUTTER_PATCH), 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                *reinterpret_cast<uint8_t*>(ADDR_STUTTER_PATCH)     = 0xB0; // mov al, 1
+                *reinterpret_cast<uint8_t*>(ADDR_STUTTER_PATCH + 1) = 0x01;
+                DWORD tmpProt = 0;
+                VirtualProtect(reinterpret_cast<LPVOID>(ADDR_STUTTER_PATCH), 2, oldProt, &tmpProt);
+                FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(ADDR_STUTTER_PATCH), 2);
+                LogMsg("SUCCESS: High-FPS SleepEx stutter fix applied at 0x%08X (32 C0 -> B0 01)!", static_cast<unsigned>(ADDR_STUTTER_PATCH));
+            } else {
+                LogMsg("ERROR: VirtualProtect failed for stutter fix (err=%lu).", GetLastError());
+            }
+        } else {
+            LogMsg("WARNING: Stutter guard signature at 0x%08X did not match; skipped.", static_cast<unsigned>(ADDR_STUTTER_SIG));
+        }
+    }
 
-    DWORD tmpProt = 0;
-    VirtualProtect(reinterpret_cast<LPVOID>(ADDR_CALL_SITE), 5, oldProt, &tmpProt);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(ADDR_CALL_SITE), 5);
-
-    LogMsg("SUCCESS: Havok hkpWorld::stepDeltaTime (SolverTau Scaling) hook installed!");
     return 0;
 }
 
