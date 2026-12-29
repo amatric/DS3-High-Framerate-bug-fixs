@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -10,7 +11,7 @@
 static bool  g_enabled        = true;
 static bool  g_fixStutter     = true;
 static float g_refDt          = 1.0f / 60.0f;
-static float g_minTau         = 0.02f;
+static float g_minTau         = 0.15f;
 static bool  g_enableLog      = true;
 static char  g_modDir[MAX_PATH] = {0};
 
@@ -44,11 +45,19 @@ static void LoadConfig() {
     g_enabled    = GetPrivateProfileIntA("PhysicsFix", "Enabled", 1, iniPath) != 0;
     g_fixStutter = GetPrivateProfileIntA("PhysicsFix", "FixHighFPSStutter", 1, iniPath) != 0;
 
-    // Reference FPS for Havok Baumgarte solver tau scaling (recommended: 60, or 30 for original console stiffness)
+    // Reference FPS for Havok Baumgarte solver tau scaling (recommended: 60)
     int refFps = GetPrivateProfileIntA("PhysicsFix", "PhysicsFPS", 60, iniPath);
     if (refFps < 20) refFps = 20;
     if (refFps > 120) refFps = 120;
     g_refDt = 1.0f / static_cast<float>(refFps);
+
+    // Minimum solver tau floor so smashed crates/debris keep crisp impact feel even at 500-1000 FPS
+    char minTauBuf[64] = {0};
+    GetPrivateProfileStringA("PhysicsFix", "MinTau", "0.15", minTauBuf, sizeof(minTauBuf), iniPath);
+    float parsedMinTau = 0.15f;
+    if (sscanf(minTauBuf, "%f", &parsedMinTau) == 1 && parsedMinTau >= 0.02f && parsedMinTau <= 0.60f) {
+        g_minTau = parsedMinTau;
+    }
 
     // Clear previous log on startup
     if (g_enableLog) {
@@ -58,8 +67,8 @@ static void LoadConfig() {
         if (f) fclose(f);
     }
 
-    LogMsg("DS3PhysicsFix v2.1 (SolverTau + StutterFix) initialized. Enabled=%d, FixHighFPSStutter=%d, PhysicsFPS=%d (refDt=%.6fs)",
-           g_enabled ? 1 : 0, g_fixStutter ? 1 : 0, refFps, g_refDt);
+    LogMsg("DS3PhysicsFix v2.2 (Sqrt SolverTau + StutterFix) initialized. Enabled=%d, FixHighFPSStutter=%d, PhysicsFPS=%d (refDt=%.6fs), MinTau=%.3f",
+           g_enabled ? 1 : 0, g_fixStutter ? 1 : 0, refFps, g_refDt, g_minTau);
 }
 
 // ============================================================================
@@ -204,8 +213,10 @@ static int __attribute__((thiscall)) HookedStepDeltaTime(void* world, float dt) 
         }
 
         if (g_baseValid) {
-            float scale = dt / g_refDt;
-            if (scale > 1.0f) scale = 1.0f;
+            float ratio = dt / g_refDt;
+            if (ratio > 1.0f) ratio = 1.0f;
+            // Use sqrt curve so high-FPS collisions don't explode, while thrown/smashed crates keep crisp impact energy
+            float scale = sqrtf(ratio);
             float scaledTau = g_baseTau * scale;
             if (scaledTau < g_minTau) scaledTau = g_minTau;
 
