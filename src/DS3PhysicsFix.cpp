@@ -8,8 +8,8 @@
 // Configuration
 // ============================================================================
 static bool  g_enabled   = true;
-static float g_fixedStep = 1.0f / 60.0f;
-static float g_maxStep   = 0.05f;
+static float g_refDt     = 1.0f / 60.0f;
+static float g_minTau    = 0.02f;
 static bool  g_enableLog = true;
 static char  g_modDir[MAX_PATH] = {0};
 
@@ -42,17 +42,11 @@ static void LoadConfig() {
     g_enableLog = GetPrivateProfileIntA("PhysicsFix", "EnableLog", 1, iniPath) != 0;
     g_enabled   = GetPrivateProfileIntA("PhysicsFix", "Enabled", 1, iniPath) != 0;
 
-    int fps = GetPrivateProfileIntA("PhysicsFix", "PhysicsFPS", 60, iniPath);
-    if (fps < 20) fps = 20;
-    if (fps > 120) fps = 120;
-    g_fixedStep = 1.0f / static_cast<float>(fps);
-
-    char maxBuf[64] = {0};
-    GetPrivateProfileStringA("PhysicsFix", "MaxStepTime", "0.05", maxBuf, sizeof(maxBuf), iniPath);
-    float parsedMax = 0.05f;
-    if (sscanf(maxBuf, "%f", &parsedMax) == 1 && parsedMax >= g_fixedStep && parsedMax <= 0.25f) {
-        g_maxStep = parsedMax;
-    }
+    // Reference FPS for Havok Baumgarte solver tau scaling (recommended: 60, or 30 for original console stiffness)
+    int refFps = GetPrivateProfileIntA("PhysicsFix", "PhysicsFPS", 60, iniPath);
+    if (refFps < 20) refFps = 20;
+    if (refFps > 120) refFps = 120;
+    g_refDt = 1.0f / static_cast<float>(refFps);
 
     // Clear previous log on startup
     if (g_enableLog) {
@@ -62,8 +56,8 @@ static void LoadConfig() {
         if (f) fclose(f);
     }
 
-    LogMsg("DS3PhysicsFix initialized. Enabled=%d, PhysicsFPS=%d (fixedStep=%.6fs), MaxStepTime=%.4fs",
-           g_enabled ? 1 : 0, fps, g_fixedStep, g_maxStep);
+    LogMsg("DS3PhysicsFix v2 (SolverTau Scaling) initialized. Enabled=%d, PhysicsFPS=%d (refDt=%.6fs)",
+           g_enabled ? 1 : 0, refFps, g_refDt);
 }
 
 // ============================================================================
@@ -130,74 +124,89 @@ HRESULT WINAPI Proxy_DllUnregisterServer() {
 } // extern "C"
 
 // ============================================================================
-// Havok hkpWorld::stepDeltaTime Hook
+// Havok hkpWorld::stepDeltaTime + hkpSolverInfo::setTauAndDamping Hook
 //
 // deadspace3.exe (ImageBase 0x00400000, no ASLR):
 //   0x00b48d10: PhysicsManager::StepPhysics(float dt)
 //   0x00b48d20: C6 47 48 01       mov byte ptr [edi + 0x48], 1
 //   0x00b48d24: E8 97 16 D6 FF    call 0x008aa3c0  ; hkpWorld::stepDeltaTime(float dt)
+//
+//   hkpWorld + 0x1c0: hkpSolverInfo m_solverInfo
+//     +0x04: float m_tau
+//     +0x08: float m_damping
+//   0x008a9510: void __thiscall hkpSolverInfo::setTauAndDamping(float tau, float damping)
+//
+// Why SolverTau Scaling instead of skipping stepDeltaTime:
+//   Skipping physics frames desyncs Havok from per-frame Kinesis / keyframe /
+//   character velocity calculations (vel = deltaPos / frameDt), causing overshoot
+//   and NaN positions (character disappearing when using Kinesis).
+//   Instead, we step Havok EVERY frame with the real dt, and dynamically scale
+//   m_solverInfo.m_tau = baseTau * min(1.0f, dt / refDt) so that the Baumgarte
+//   penetration recovery velocity (tau / dt) stays constant regardless of FPS!
 // ============================================================================
-static constexpr uintptr_t ADDR_SIGNATURE    = 0x00b48d20;
-static constexpr uintptr_t ADDR_CALL_SITE    = 0x00b48d24;
-static constexpr uintptr_t ADDR_STEP_ORIG    = 0x008aa3c0;
+static constexpr uintptr_t ADDR_SIGNATURE        = 0x00b48d20;
+static constexpr uintptr_t ADDR_CALL_SITE        = 0x00b48d24;
+static constexpr uintptr_t ADDR_STEP_ORIG        = 0x008aa3c0;
+static constexpr uintptr_t ADDR_SET_TAU_DAMPING  = 0x008a9510;
+static constexpr uintptr_t OFFSET_SOLVER_INFO    = 0x1c0;
 
 static const uint8_t EXPECTED_BYTES[9] = {
     0xC6, 0x47, 0x48, 0x01,       // mov byte ptr [edi + 0x48], 1
     0xE8, 0x97, 0x16, 0xD6, 0xFF  // call 0x008aa3c0
 };
 
-typedef int (__attribute__((thiscall)) *StepDeltaTimeFn)(void* world, float dt);
-static const StepDeltaTimeFn OrigStepDeltaTime = reinterpret_cast<StepDeltaTimeFn>(ADDR_STEP_ORIG);
+typedef int  (__attribute__((thiscall)) *StepDeltaTimeFn)(void* world, float dt);
+typedef void (__attribute__((thiscall)) *SetTauAndDampingFn)(void* solverInfo, float tau, float damping);
 
-static void*    g_lastWorld     = nullptr;
-static float    g_accumulator   = 0.0f;
-static uint64_t g_totalCalls    = 0;
-static uint64_t g_executedSteps = 0;
-static uint64_t g_skippedSteps  = 0;
-static bool     g_loggedStats   = false;
+static const StepDeltaTimeFn    OrigStepDeltaTime = reinterpret_cast<StepDeltaTimeFn>(ADDR_STEP_ORIG);
+static const SetTauAndDampingFn SetTauAndDamping  = reinterpret_cast<SetTauAndDampingFn>(ADDR_SET_TAU_DAMPING);
+
+static void*    g_lastWorld   = nullptr;
+static float    g_baseTau     = 0.6f;
+static float    g_baseDamp    = 1.0f;
+static bool     g_baseValid   = false;
+static uint64_t g_totalCalls  = 0;
+static bool     g_loggedStats = false;
 
 static int __attribute__((thiscall)) HookedStepDeltaTime(void* world, float dt) {
-    if (!g_enabled || dt <= 0.0f || dt > 0.25f) {
-        return OrigStepDeltaTime(world, dt);
-    }
+    if (g_enabled && world != nullptr && dt > 0.0f && dt < 0.25f) {
+        uint8_t* solverInfo = reinterpret_cast<uint8_t*>(world) + OFFSET_SOLVER_INFO;
 
-    if (world != g_lastWorld) {
-        g_lastWorld = world;
-        g_accumulator = 0.0f;
-    }
-
-    g_totalCalls++;
-
-    // Log a one-time confirmation after 300 frames so user can verify it's active
-    if (!g_loggedStats && g_totalCalls >= 300) {
-        g_loggedStats = true;
-        LogMsg("Active stats after %llu frames: executed=%llu, skipped=%llu, last_dt=%.5fs (%.1f FPS)",
-               g_totalCalls, g_executedSteps, g_skippedSteps, dt, (dt > 0.0f ? 1.0f / dt : 0.0f));
-    }
-
-    // If running at or below target PhysicsFPS, run normal step (flushing any tiny remainder)
-    if (dt >= g_fixedStep) {
-        float step = g_accumulator + dt;
-        if (step > g_maxStep) step = g_maxStep;
-        g_accumulator = 0.0f;
-        g_executedSteps++;
-        return OrigStepDeltaTime(world, step);
-    }
-
-    // High FPS path: accumulate dt and step Havok at fixed timestep (e.g. 1/60s)
-    g_accumulator += dt;
-    if (g_accumulator >= g_fixedStep) {
-        g_accumulator -= g_fixedStep;
-        if (g_accumulator > g_fixedStep * 2.0f) {
-            g_accumulator = 0.0f;
+        if (world != g_lastWorld) {
+            g_lastWorld = world;
+            float tau  = *reinterpret_cast<float*>(solverInfo + 0x04);
+            float damp = *reinterpret_cast<float*>(solverInfo + 0x08);
+            if (tau >= 0.05f && tau <= 2.0f && damp >= 0.05f && damp <= 2.0f) {
+                g_baseTau   = tau;
+                g_baseDamp  = damp;
+                g_baseValid = true;
+                LogMsg("Detected new hkpWorld (0x%08X): baseTau=%.4f, baseDamp=%.4f",
+                       static_cast<unsigned>(reinterpret_cast<uintptr_t>(world)), g_baseTau, g_baseDamp);
+            } else {
+                g_baseValid = false;
+                LogMsg("WARNING: Unexpected solverInfo values at hkpWorld (0x%08X): tau=%.4f, damp=%.4f",
+                       static_cast<unsigned>(reinterpret_cast<uintptr_t>(world)), tau, damp);
+            }
         }
-        g_executedSteps++;
-        return OrigStepDeltaTime(world, g_fixedStep);
+
+        if (g_baseValid) {
+            float scale = dt / g_refDt;
+            if (scale > 1.0f) scale = 1.0f;
+            float scaledTau = g_baseTau * scale;
+            if (scaledTau < g_minTau) scaledTau = g_minTau;
+
+            SetTauAndDamping(solverInfo, scaledTau, g_baseDamp);
+
+            g_totalCalls++;
+            if (!g_loggedStats && g_totalCalls >= 300) {
+                g_loggedStats = true;
+                LogMsg("Active stats after %llu frames: last_dt=%.5fs (%.1f FPS), scaledTau=%.4f (baseTau=%.4f, damp=%.4f)",
+                       g_totalCalls, dt, (dt > 0.0f ? 1.0f / dt : 0.0f), scaledTau, g_baseTau, g_baseDamp);
+            }
+        }
     }
 
-    // Intermediate high-FPS render frame: skip Havok step, return HK_STEP_RESULT_SUCCESS (0)
-    g_skippedSteps++;
-    return 0;
+    return OrigStepDeltaTime(world, dt);
 }
 
 static bool IsMemoryReadable(uintptr_t addr, size_t size) {
@@ -224,7 +233,7 @@ static DWORD WINAPI InitThread(LPVOID) {
 
     LogMsg("Waiting for deadspace3.exe .text section to be decrypted...");
     bool found = false;
-    for (int attempt = 0; attempt < 2400; ++attempt) { // up to 60 seconds
+    for (int attempt = 0; attempt < 2400; ++attempt) {
         if (IsMemoryReadable(ADDR_SIGNATURE, sizeof(EXPECTED_BYTES))) {
             if (memcmp(reinterpret_cast<const void*>(ADDR_SIGNATURE), EXPECTED_BYTES, sizeof(EXPECTED_BYTES)) == 0) {
                 found = true;
@@ -259,7 +268,7 @@ static DWORD WINAPI InitThread(LPVOID) {
     VirtualProtect(reinterpret_cast<LPVOID>(ADDR_CALL_SITE), 5, oldProt, &tmpProt);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(ADDR_CALL_SITE), 5);
 
-    LogMsg("SUCCESS: Havok hkpWorld::stepDeltaTime hook installed!");
+    LogMsg("SUCCESS: Havok hkpWorld::stepDeltaTime (SolverTau Scaling) hook installed!");
     return 0;
 }
 
